@@ -10,7 +10,7 @@ import os
 import tomllib
 
 from app.core.me3_service import (
-    ME3_GAME_MAP, ME3_PROFILE_PREFIX, slugify, write_me3_profile,
+    ME3_GAME_MAP, ME3_PROFILE_PREFIX, find_package_dir, slugify, write_me3_profile,
 )
 
 # Map ME2 config filename suffixes → our internal game_id
@@ -505,8 +505,10 @@ def _rebuild_me3_profile(game_id: str, me3_exe_path: str, config):
             if dlls:
                 native_paths.extend(dlls)
             # Only add as package if it has asset content
-            if _has_asset_content(p):
-                pkg_paths.append(p)
+            # (which may live in a subfolder of the mod directory)
+            pkg_dir = find_package_dir(p)
+            if pkg_dir:
+                pkg_paths.append(pkg_dir)
     write_me3_profile(game_id, pkg_paths, me3_exe_path, native_dlls=native_paths)
 
 
@@ -528,19 +530,6 @@ def _find_dlls_in_mod(mod_dir: str) -> list[str]:
     except OSError:
         pass
     return dlls
-
-
-def _has_asset_content(mod_dir: str) -> bool:
-    """Check if a mod directory has FromSoft asset override content."""
-    try:
-        entries = {e.name.lower() for e in os.scandir(mod_dir)}
-    except OSError:
-        return False
-    if entries & _ASSET_SUBDIRS:
-        return True
-    if "regulation.bin" in entries:
-        return True
-    return any(n.endswith(".dcx") for n in entries)
 
 
 def _resolve_path(rel_path: str, base_dir: str) -> str:

@@ -301,9 +301,9 @@ class MainWindow(QMainWindow):
         3. Co-op mod in config with valid path → just write the ME3 profile
         """
         from app.core.me3_service import (find_me3_executable, write_me3_profile,
-                                          ME3_GAME_MAP)
+                                          find_package_dir, ME3_GAME_MAP)
         from app.config.game_definitions import GAME_DEFINITIONS
-        from app.ui.tabs.mods_tab import _find_native_dlls, _has_asset_content
+        from app.ui.tabs.mods_tab import _find_native_dlls
 
         me3_path = find_me3_executable(self._config.get_me3_path())
         if not me3_path:
@@ -356,8 +356,9 @@ class MainWindow(QMainWindow):
                     dlls = _find_native_dlls(p)
                     if dlls:
                         native_paths.extend(dlls)
-                    if _has_asset_content(p):
-                        pkg_paths.append(p)
+                    pkg_dir = find_package_dir(p)
+                    if pkg_dir:
+                        pkg_paths.append(pkg_dir)
             write_me3_profile(game_id, pkg_paths, me3_path, native_dlls=native_paths)
 
     # ------------------------------------------------------------------

@@ -180,6 +180,64 @@ def download_and_install_me3(progress_callback=None) -> dict:
     return {"success": True, "message": f"ME3 {release['version']} installed", "path": me3_path}
 
 
+# Known FromSoft asset subdirectory names
+_ASSET_SUBDIRS = {"chr", "parts", "param", "sfx", "map", "obj", "menu", "msg",
+                  "shader", "sound", "event", "script", "action"}
+
+
+def _asset_score(path: str) -> tuple[int, bool]:
+    """Return (number of known asset subdirs, has loose regulation.bin/.dcx)."""
+    subdirs = 0
+    loose = False
+    try:
+        for e in os.scandir(path):
+            name = e.name.lower()
+            if e.is_dir():
+                if name in _ASSET_SUBDIRS:
+                    subdirs += 1
+            elif name == "regulation.bin" or name.endswith(".dcx"):
+                loose = True
+    except OSError:
+        pass
+    return subdirs, loose
+
+
+def find_package_dir(mod_dir: str) -> str | None:
+    """Return the directory ME3 should mount as the asset package for a mod.
+
+    Usually that is mod_dir itself, but mods shipped as a full Mod Engine 2
+    bundle keep their content one level down (e.g. <mod>/AC6mod/parts/...),
+    sometimes with a stray regulation.bin left at the top level. Mounting the
+    top level then loads only that file and none of the real assets.
+
+    Order of preference:
+      1. mod_dir, if it contains asset subdirs (chr/, parts/, param/, ...)
+      2. the immediate subdirectory with the most asset subdirs
+      3. mod_dir, if it has a loose regulation.bin or .dcx file
+    Returns None if nothing looks like asset content.
+    """
+    root_subdirs, root_loose = _asset_score(mod_dir)
+    if root_subdirs:
+        return mod_dir
+
+    best_dir, best_subdirs = None, 0
+    try:
+        children = sorted(
+            (e for e in os.scandir(mod_dir) if e.is_dir()),
+            key=lambda e: e.name.lower(),
+        )
+    except OSError:
+        children = []
+    for child in children:
+        subdirs, _ = _asset_score(child.path)
+        if subdirs > best_subdirs:
+            best_dir, best_subdirs = child.path, subdirs
+
+    if best_dir:
+        return best_dir
+    return mod_dir if root_loose else None
+
+
 def get_me3_profiles_dir(me3_exe_path: str) -> str:
     """Return (and create) the profiles directory next to the me3 executable."""
     profiles_dir = os.path.join(os.path.dirname(me3_exe_path), "profiles")
