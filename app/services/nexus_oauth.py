@@ -38,8 +38,17 @@ USER_AGENT = f"FromSoftModManager/{_read_version()}"
 NEXUS_AUTH_URL = "https://users.nexusmods.com/oauth/authorize"
 NEXUS_TOKEN_URL = "https://users.nexusmods.com/oauth/token"
 CLIENT_ID = "fromsoft_mod_manager"
-REDIRECT_URI = "http://127.0.0.1:9876/callback"
+# Preferred callback port (the one registered with Nexus). If another program
+# already holds it, we fall back to an OS-assigned free port; loopback redirect
+# URIs may use any port per RFC 8252 section 7.3.
 REDIRECT_PORT = 9876
+
+
+def _redirect_uri(port: int) -> str:
+    return f"http://127.0.0.1:{port}/callback"
+
+
+REDIRECT_URI = _redirect_uri(REDIRECT_PORT)
 
 # RSA public key for JWT verification (from Nexus docs)
 NEXUS_PUBLIC_KEY = (
@@ -104,8 +113,12 @@ def extract_user_info(access_token: str) -> dict:
 
 # ── Token exchange & refresh ─────────────────────────────────────
 
-def exchange_code_for_tokens(code: str, code_verifier: str) -> dict:
+def exchange_code_for_tokens(
+    code: str, code_verifier: str, redirect_uri: str = REDIRECT_URI
+) -> dict:
     """Exchange an authorization code for access + refresh tokens.
+
+    redirect_uri must match the one sent in the authorize request.
 
     Returns:
         {"access_token", "refresh_token", "expires_in", "token_type"}
@@ -114,7 +127,7 @@ def exchange_code_for_tokens(code: str, code_verifier: str) -> dict:
     body = urlencode({
         "grant_type": "authorization_code",
         "client_id": CLIENT_ID,
-        "redirect_uri": REDIRECT_URI,
+        "redirect_uri": redirect_uri,
         "code": code,
         "code_verifier": code_verifier,
         "scope": "",
@@ -236,6 +249,12 @@ class _CallbackHandler(BaseHTTPRequestHandler):
 class _OAuthHTTPServer(HTTPServer):
     """HTTPServer subclass to hold OAuth state."""
 
+    # HTTPServer defaults to SO_REUSEADDR, which on Windows lets us bind a
+    # port another program is already listening on. The browser callback then
+    # reaches that program instead of us (ERR_INVALID_HTTP_RESPONSE). Fail
+    # the bind instead so we can detect the conflict and pick another port.
+    allow_reuse_address = False
+
     def __init__(self, state: str, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.expected_state = state
@@ -264,6 +283,7 @@ class NexusOAuthClient:
         self._error: str | None = None
         self._code_verifier: str = ""
         self._state: str = ""
+        self._redirect_uri: str = REDIRECT_URI
         self._server: _OAuthHTTPServer | None = None
         self._thread: threading.Thread | None = None
         self._done = threading.Event()
@@ -278,16 +298,24 @@ class NexusOAuthClient:
         code_challenge = _generate_code_challenge(self._code_verifier)
         self._state = str(uuid.uuid4())
 
-        # Start localhost callback server
-        try:
-            self._server = _OAuthHTTPServer(
-                self._state,
-                ("127.0.0.1", REDIRECT_PORT),
-                _CallbackHandler,
-            )
-        except OSError as e:
-            self._error = f"Could not start callback server on port {REDIRECT_PORT}: {e}"
+        # Start localhost callback server: preferred port first, then any
+        # free port chosen by the OS (port 0) if the preferred one is taken.
+        self._server = None
+        last_err: OSError | None = None
+        for port in (REDIRECT_PORT, 0):
+            try:
+                self._server = _OAuthHTTPServer(
+                    self._state,
+                    ("127.0.0.1", port),
+                    _CallbackHandler,
+                )
+                break
+            except OSError as e:
+                last_err = e
+        if not self._server:
+            self._error = f"Could not start local callback server: {last_err}"
             return
+        self._redirect_uri = _redirect_uri(self._server.server_address[1])
 
         self._thread = threading.Thread(target=self._serve, daemon=True)
         self._thread.start()
@@ -297,7 +325,7 @@ class NexusOAuthClient:
             "client_id": CLIENT_ID,
             "response_type": "code",
             "scope": "",
-            "redirect_uri": REDIRECT_URI,
+            "redirect_uri": self._redirect_uri,
             "state": self._state,
             "code_challenge_method": "S256",
             "code_challenge": code_challenge,
@@ -346,7 +374,7 @@ class NexusOAuthClient:
             if server.oauth_code:
                 # Exchange the code for tokens
                 tokens = exchange_code_for_tokens(
-                    server.oauth_code, self._code_verifier
+                    server.oauth_code, self._code_verifier, self._redirect_uri
                 )
                 if "error" in tokens:
                     self._error = tokens["error"]
@@ -358,3 +386,9 @@ class NexusOAuthClient:
                     self._tokens = tokens
                 self._done.set()
                 break
+
+        # Release the port as soon as the flow ends (success, error or stop).
+        try:
+            server.server_close()
+        except Exception:
+            pass
