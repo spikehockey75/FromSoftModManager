@@ -8,7 +8,7 @@ from PySide6.QtCore import Qt, Signal, QTimer, QThread, QObject
 from PySide6.QtGui import QPixmap, QFont, QPainter, QColor
 from app.config.config_manager import ConfigManager
 from app.services.nexus_service import NexusService
-from app.services.nexus_oauth import NexusOAuthClient, refresh_access_token
+from app.services.nexus_oauth import NexusOAuthClient, refresh_access_token, USER_AGENT
 
 
 class _RefreshWorker(QObject):
@@ -444,7 +444,7 @@ class _ValidateWorker(QObject):
                 headers={
                     "Authorization": f"Bearer {self._token}",
                     "Content-Type": "application/json",
-                    "User-Agent": "FromSoftModManager/2.1.0",
+                    "User-Agent": USER_AGENT,
                 },
                 method="POST",
             )
