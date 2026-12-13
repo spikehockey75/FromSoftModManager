@@ -1,9 +1,11 @@
 name: Check Version Increment
 
+# Runs on every PR to main (no paths filter) so a PR that forgets to bump
+# VERSION fails here instead of merging and silently skipping the release.
 on:
   pull_request:
-    paths:
-      - 'VERSION'
+    branches:
+      - main
 
 jobs:
   check-version:
@@ -41,11 +43,19 @@ jobs:
           echo "PR version: $PR_VERSION"
           echo "Base version: $BASE_VERSION"
           
+          if ! echo "$PR_VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then
+            echo "❌ VERSION must be MAJOR.MINOR.PATCH (got '$PR_VERSION')"
+            exit 1
+          fi
+
+          HIGHEST=$(printf '%s\n%s\n' "$PR_VERSION" "$BASE_VERSION" | sort -V | tail -n 1)
           if [ "$PR_VERSION" = "$BASE_VERSION" ]; then
             echo "❌ Version has not been incremented!"
             echo "Please update the VERSION file before merging."
             exit 1
+          elif [ "$HIGHEST" != "$PR_VERSION" ]; then
+            echo "❌ Version $PR_VERSION is lower than $BASE_VERSION on main."
+            exit 1
           else
             echo "✅ Version has been incremented from $BASE_VERSION to $PR_VERSION"
-            exit 0
           fi
