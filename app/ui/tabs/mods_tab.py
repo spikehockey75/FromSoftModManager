@@ -28,16 +28,12 @@ def _mdl2_icon(char: str, size: int = 16, color: str = "#c0c0d8") -> QIcon:
     return QIcon(px)
 from app.config.game_definitions import GAME_DEFINITIONS
 from app.core.mod_installer import install_mod_from_zip
-from app.core.me3_service import write_me3_profile, find_me3_executable, ME3_GAME_MAP, slugify
+from app.core.me3_service import (write_me3_profile, find_me3_executable,
+                                  find_package_dir, ME3_GAME_MAP, slugify)
 from app.core.mod_updater import write_fsmm_version, read_fsmm_version
 from app.services.nexus_service import NexusService
 from app.ui.dialogs.confirm_dialog import ConfirmDialog
 from app.ui.widgets.toggle_switch import ToggleSwitch
-
-# Known FromSoft asset subdirectory names
-_ASSET_SUBDIRS = {"chr", "parts", "param", "sfx", "map", "obj", "menu", "msg",
-                  "shader", "sound", "event", "script", "action"}
-
 
 def _find_native_dlls(mod_dir: str) -> list[str]:
     """Find DLL files in a mod directory (recursively, one level deep)."""
@@ -54,24 +50,6 @@ def _find_native_dlls(mod_dir: str) -> list[str]:
     except OSError:
         pass
     return dlls
-
-
-def _has_asset_content(mod_dir: str) -> bool:
-    """Check if a mod directory has FromSoft asset override content."""
-    try:
-        entries = {e.name.lower() for e in os.scandir(mod_dir)}
-    except OSError:
-        return False
-    # Has known asset subdirs?
-    if entries & _ASSET_SUBDIRS:
-        return True
-    # Has .dcx files or regulation.bin?
-    if "regulation.bin" in entries:
-        return True
-    for name in entries:
-        if name.endswith(".dcx"):
-            return True
-    return False
 
 
 # ──────────────────────────────────────────────────────────────────────
@@ -1340,7 +1318,7 @@ class ModsTab(QWidget):
         # Warn if the mod has no content ME3 can load
         if self._is_me3_game and mod_dict.get("path") and os.path.isdir(mod_dict["path"]):
             dlls = _find_native_dlls(mod_dict["path"])
-            assets = _has_asset_content(mod_dict["path"])
+            assets = find_package_dir(mod_dict["path"])
             if not dlls and not assets:
                 self.log_message.emit(
                     f"Note: {mod_dict.get('name', mod_id)} has no DLLs or game assets — "
@@ -1398,8 +1376,10 @@ class ModsTab(QWidget):
                 if dlls:
                     native_paths.extend(dlls)
                 # Only add as package if it has asset override content
-                if _has_asset_content(p):
-                    pkg_paths.append(p)
+                # (which may live in a subfolder of the mod directory)
+                pkg_dir = find_package_dir(p)
+                if pkg_dir:
+                    pkg_paths.append(pkg_dir)
         write_me3_profile(self._game_id, pkg_paths, me3_path, native_dlls=native_paths)
 
     # ------------------------------------------------------------------
