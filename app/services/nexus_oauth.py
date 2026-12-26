@@ -274,10 +274,14 @@ class _CallbackHandler(BaseHTTPRequestHandler):
 
 
 class _OAuthHTTPServer(ThreadingHTTPServer):
-    """HTTP server that holds OAuth state.
+    """HTTP server for one sign-in attempt; holds everything that attempt needs.
 
     Threaded so that a connection which is open but idle (a browser's
     speculative connection) cannot block the real callback request behind it.
+
+    The PKCE verifier, redirect URI and cancel flag live here rather than on
+    the client, so a listener left over from an earlier attempt can never use
+    or change the state of a newer one.
     """
 
     # HTTPServer defaults to SO_REUSEADDR, which on Windows lets us bind a
@@ -288,9 +292,12 @@ class _OAuthHTTPServer(ThreadingHTTPServer):
     daemon_threads = True
     block_on_close = False   # don't wait for idle connections when closing
 
-    def __init__(self, state: str, *args, **kwargs):
+    def __init__(self, state: str, code_verifier: str, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.expected_state = state
+        self.code_verifier = code_verifier
+        self.redirect_uri = _redirect_uri(self.server_address[1])
+        self.cancelled = threading.Event()
         self.oauth_code = None
         self.oauth_error = None
         self.result_lock = threading.Lock()
@@ -319,52 +326,58 @@ class NexusOAuthClient:
     def __init__(self):
         self._tokens: dict | None = None
         self._error: str | None = None
-        self._code_verifier: str = ""
         self._state: str = ""
         self._redirect_uri: str = REDIRECT_URI
+        # The current attempt's server. Only this server may publish a result.
         self._server: _OAuthHTTPServer | None = None
-        self._thread: threading.Thread | None = None
-        self._cancelled = threading.Event()
+        self._lock = threading.Lock()
 
     def start(self):
-        """Generate PKCE params, start localhost server, and open browser."""
-        self._tokens = None
-        self._error = None
-        self._cancelled.clear()
+        """Generate PKCE params, start localhost server, and open browser.
 
-        self._code_verifier = _generate_code_verifier()
-        code_challenge = _generate_code_challenge(self._code_verifier)
-        self._state = str(uuid.uuid4())
+        Starting again abandons any attempt still in progress on this client.
+        """
+        code_verifier = _generate_code_verifier()
+        code_challenge = _generate_code_challenge(code_verifier)
+        state = str(uuid.uuid4())
 
         # Start localhost callback server: preferred port first, then any
         # free port chosen by the OS (port 0) if the preferred one is taken.
-        self._server = None
+        server = None
         last_err: OSError | None = None
         for port in (REDIRECT_PORT, 0):
             try:
-                self._server = _OAuthHTTPServer(
-                    self._state,
+                server = _OAuthHTTPServer(
+                    state,
+                    code_verifier,
                     ("127.0.0.1", port),
                     _CallbackHandler,
                 )
                 break
             except OSError as e:
                 last_err = e
-        if not self._server:
-            self._error = f"Could not start local callback server: {last_err}"
-            return
-        self._redirect_uri = _redirect_uri(self._server.server_address[1])
 
-        self._thread = threading.Thread(target=self._serve, daemon=True)
-        self._thread.start()
+        with self._lock:
+            if self._server:
+                self._server.cancelled.set()
+            self._server = server
+            self._tokens = None
+            self._error = None
+            self._state = state
+            if not server:
+                self._error = f"Could not start local callback server: {last_err}"
+                return
+            self._redirect_uri = server.redirect_uri
+
+        threading.Thread(target=self._serve, args=(server,), daemon=True).start()
 
         # Build and open authorize URL
         params = urlencode({
             "client_id": CLIENT_ID,
             "response_type": "code",
             "scope": "",
-            "redirect_uri": self._redirect_uri,
-            "state": self._state,
+            "redirect_uri": server.redirect_uri,
+            "state": state,
             "code_challenge_method": "S256",
             "code_challenge": code_challenge,
         })
@@ -376,37 +389,36 @@ class NexusOAuthClient:
         Returns (tokens_dict, error).
         tokens_dict keys: access_token, refresh_token, expires_at, user
         """
-        return self._tokens, self._error
+        with self._lock:
+            return self._tokens, self._error
 
     def stop(self):
         """End the flow. Safe to call at any point, including after success.
 
-        Before a result arrives this cancels the flow and the callback server
-        closes within its poll interval. After a result it does nothing more:
-        the server lingers briefly to answer repeated callbacks, then closes
-        itself.
+        Before a result arrives this cancels the attempt and its callback
+        server closes within its poll interval. After a result the server
+        lingers briefly to answer repeated callbacks, then closes itself.
+        Either way, nothing from this attempt is published after stop().
         """
-        self._cancelled.set()
-        self._server = None
+        with self._lock:
+            if self._server:
+                self._server.cancelled.set()
+            self._server = None
 
-    def _serve(self):
-        """Run the callback server until cancelled, or until shortly after a result."""
-        server = self._server
-        if not server:
-            return
-
+    def _serve(self, server: _OAuthHTTPServer):
+        """Run one attempt's server until cancelled, or until shortly after a result."""
         linger_until = None
         while True:
             now = time.monotonic()
             if linger_until is None:
+                if server.cancelled.is_set():
+                    break   # abandoned before its result was picked up
                 if server.oauth_code or server.oauth_error:
                     # Finish on another thread so we keep answering requests.
                     linger_until = now + _LINGER_SECONDS
                     threading.Thread(
                         target=self._finish, args=(server,), daemon=True
                     ).start()
-                elif self._cancelled.is_set():
-                    break
             elif now >= linger_until:
                 break
 
@@ -421,17 +433,20 @@ class NexusOAuthClient:
             pass
 
     def _finish(self, server: _OAuthHTTPServer):
-        """Turn the callback result into tokens or an error for poll()."""
-        if server.oauth_error:
-            self._error = server.oauth_error
-            return
+        """Turn one attempt's callback result into tokens or an error for poll()."""
+        tokens, error = None, server.oauth_error
+        if not error:
+            result = exchange_code_for_tokens(
+                server.oauth_code, server.code_verifier, server.redirect_uri
+            )
+            if "error" in result:
+                error = result["error"]
+            else:
+                # Attach user info extracted from JWT
+                result["user"] = extract_user_info(result.get("access_token", ""))
+                tokens = result
 
-        tokens = exchange_code_for_tokens(
-            server.oauth_code, self._code_verifier, self._redirect_uri
-        )
-        if "error" in tokens:
-            self._error = tokens["error"]
-        else:
-            # Attach user info extracted from JWT
-            tokens["user"] = extract_user_info(tokens.get("access_token", ""))
-            self._tokens = tokens
+        with self._lock:
+            # Publish only if this is still the client's current attempt.
+            if self._server is server:
+                self._tokens, self._error = tokens, error
