@@ -116,26 +116,8 @@ class ConfigManager:
         return self._config.get("nexus_tokens", {})
 
     def get_nexus_access_token(self) -> str:
-        """Return the credential for Nexus API calls, or empty string.
-
-        This is the OAuth access token, or the personal API key when the user
-        connected with one instead (see is_nexus_api_key_auth).
-        """
-        return self.get_nexus_tokens().get("access_token", "") or self.get_nexus_api_key()
-
-    def get_nexus_api_key(self) -> str:
-        """Return the personal API key the user pasted in Settings, if any."""
-        return self._config.get("nexus_personal_api_key", "")
-
-    def set_nexus_api_key(self, api_key: str):
-        """Connect with a personal API key (fallback for browser sign-in)."""
-        self._config.pop("nexus_tokens", None)
-        self._config["nexus_personal_api_key"] = api_key
-        self.save()
-
-    def is_nexus_api_key_auth(self) -> bool:
-        """True when connected with a personal API key rather than OAuth."""
-        return bool(self.get_nexus_api_key()) and not self.get_nexus_tokens().get("access_token")
+        """Convenience: return the current access token, or empty string."""
+        return self.get_nexus_tokens().get("access_token", "")
 
     def set_nexus_tokens(self, tokens: dict):
         """Store OAuth tokens (access_token, refresh_token, expires_at)."""
@@ -144,8 +126,6 @@ class ConfigManager:
             "refresh_token": tokens.get("refresh_token", ""),
             "expires_at": tokens.get("expires_at", 0),
         }
-        # Browser sign-in replaces a pasted API key
-        self._config.pop("nexus_personal_api_key", None)
         self.save()
 
     def is_nexus_token_expired(self) -> bool:
@@ -164,7 +144,6 @@ class ConfigManager:
 
     def clear_nexus_auth(self):
         self._config.pop("nexus_tokens", None)
-        self._config.pop("nexus_personal_api_key", None)
         self._config.pop("nexus_user", None)
         self.save()
 

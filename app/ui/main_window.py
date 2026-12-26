@@ -428,9 +428,6 @@ class MainWindow(QMainWindow):
     def _on_settings(self):
         dlg = SettingsDialog(self._config, parent=self)
         dlg.settings_saved.connect(self._on_settings_saved)
-        dlg.nexus_connected.connect(
-            lambda: self._on_nexus_auth_changed(self._config.get_nexus_access_token())
-        )
         dlg.exec()
 
     def _on_nexus_auth_changed(self, api_key: str):
