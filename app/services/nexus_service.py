@@ -38,13 +38,46 @@ def parse_nexus_url(url: str) -> "tuple[str, int] | None":
     return (m.group(1), int(m.group(2))) if m else None
 
 
+def validate_api_key(api_key: str) -> dict:
+    """Check a personal API key with Nexus.
+
+    Returns user info {"name", "is_premium", "is_supporter", "profile_url"},
+    or {"error": "..."} if the key is rejected or Nexus can't be reached.
+    """
+    result = NexusService(api_key, is_api_key=True).validate_user()
+    if not isinstance(result, dict):
+        return {"error": "Unexpected response from Nexus"}
+    if result.get("requires_auth"):
+        return {"error": "Nexus did not accept that API key. Check that you copied the whole key."}
+    if "error" in result:
+        return {"error": f"Could not reach Nexus: {result['error']}"}
+    return {
+        "name": result.get("name", ""),
+        "is_premium": result.get("is_premium", False),
+        "is_supporter": result.get("is_supporter", False),
+        "profile_url": result.get("profile_url", ""),
+    }
+
+
 class NexusService:
-    def __init__(self, access_token: str = "", config=None):
+    def __init__(self, access_token: str = "", config=None, is_api_key: bool | None = None):
+        """access_token is an OAuth access token or a personal API key.
+
+        is_api_key says which; left as None it is worked out from config.
+        """
         self.access_token = access_token
         self._config = config  # ConfigManager for auto-refresh
+        if is_api_key is None:
+            is_api_key = bool(
+                config and access_token and config.is_nexus_api_key_auth()
+                and access_token == config.get_nexus_api_key()
+            )
+        self._is_api_key = is_api_key
 
     def _ensure_token(self):
         """Refresh the access token if expired. Updates self and config."""
+        if self._is_api_key:
+            return  # personal API keys don't expire or refresh
         if not self._config or not self.access_token:
             return
         if not self._config.is_nexus_token_expired():
@@ -70,7 +103,9 @@ class NexusService:
             "User-Agent": f"FromSoftModManager/{APPLICATION_VERSION}",
             "Accept": "application/json",
         }
-        if self.access_token:
+        if self.access_token and self._is_api_key:
+            h["apikey"] = self.access_token
+        elif self.access_token:
             h["Authorization"] = f"Bearer {self.access_token}"
         return h
 

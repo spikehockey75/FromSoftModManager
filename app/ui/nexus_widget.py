@@ -67,6 +67,14 @@ class NexusAuthDialog(QDialog):
         self._status_lbl.setVisible(False)
         layout.addWidget(self._status_lbl)
 
+        hint = QLabel(
+            "Browser sign-in not working? Open Settings and paste your "
+            "Nexus personal API key instead."
+        )
+        hint.setWordWrap(True)
+        hint.setStyleSheet("color:#8888aa;font-size:11px;")
+        layout.addWidget(hint)
+
         # ── Cancel button ──────────────────────────────────
         cancel_btn = QPushButton("Cancel")
         cancel_btn.clicked.connect(self._on_cancel)

@@ -3,8 +3,10 @@
 import os
 from PySide6.QtWidgets import (QDialog, QVBoxLayout, QHBoxLayout, QLabel,
                                 QPushButton, QLineEdit, QCheckBox, QFileDialog,
-                                QGroupBox, QFormLayout, QDialogButtonBox)
+                                QGroupBox, QFormLayout, QDialogButtonBox, QWidget)
 from PySide6.QtCore import Qt, Signal
+
+NEXUS_API_KEY_PAGE = "https://www.nexusmods.com/users/myaccount?tab=api"
 from app.config.config_manager import ConfigManager, _DEFAULT_MODS_DIR
 
 
@@ -12,6 +14,8 @@ class SettingsDialog(QDialog):
     settings_saved = Signal()
     _update_checked = Signal(object)  # internal: update check result from bg thread
     _me3_update_checked = Signal(object)  # internal: ME3 update check result
+    _api_key_checked = Signal(str, object)  # internal: (api_key, validation result)
+    nexus_connected = Signal()  # user connected a Nexus account from this dialog
 
     def __init__(self, config: ConfigManager, parent=None):
         super().__init__(parent)
@@ -49,6 +53,46 @@ class SettingsDialog(QDialog):
         )
         self._signout_btn.clicked.connect(self._sign_out)
         nexus_layout.addRow("", self._signout_btn)
+
+        # Fallback sign-in: paste a personal API key (shown when not connected)
+        self._api_key_box = QWidget()
+        key_layout = QVBoxLayout(self._api_key_box)
+        key_layout.setContentsMargins(0, 0, 0, 0)
+        key_layout.setSpacing(6)
+
+        key_row = QHBoxLayout()
+        self._api_key_edit = QLineEdit()
+        self._api_key_edit.setEchoMode(QLineEdit.Password)
+        self._api_key_edit.setPlaceholderText("Paste your Nexus personal API key")
+        self._api_key_edit.returnPressed.connect(self._connect_api_key)
+        self._api_key_btn = QPushButton("Connect")
+        self._api_key_btn.setObjectName("btn_blue")
+        self._api_key_btn.setFixedWidth(80)
+        self._api_key_btn.clicked.connect(self._connect_api_key)
+        key_row.addWidget(self._api_key_edit)
+        key_row.addWidget(self._api_key_btn)
+        key_layout.addLayout(key_row)
+
+        key_help = QLabel(
+            "Use this if signing in through your browser doesn't work. "
+            f"<a href='{NEXUS_API_KEY_PAGE}' style='color:#6fa8ff;'>Open your Nexus "
+            "API keys page</a>, scroll to Personal API Key at the bottom, "
+            "and copy it here."
+        )
+        key_help.setWordWrap(True)
+        key_help.setOpenExternalLinks(True)
+        key_help.setStyleSheet("font-size:11px;color:#8888aa;")
+        key_layout.addWidget(key_help)
+
+        self._api_key_status = QLabel("")
+        self._api_key_status.setWordWrap(True)
+        self._api_key_status.setStyleSheet("font-size:11px;color:#8888aa;")
+        self._api_key_status.setVisible(False)
+        key_layout.addWidget(self._api_key_status)
+
+        nexus_layout.addRow("API key:", self._api_key_box)
+        self._api_key_row_label = nexus_layout.labelForField(self._api_key_box)
+        self._api_key_checked.connect(self._on_api_key_checked)
 
         layout.addWidget(nexus_group)
 
@@ -156,17 +200,63 @@ class SettingsDialog(QDialog):
         btn_box.rejected.connect(self.reject)
         layout.addWidget(btn_box)
 
-    def _load(self):
+    def _load_nexus(self):
+        """Show the Nexus connection state."""
         token = self._config.get_nexus_access_token()
         user = self._config.get_nexus_user_info()
         if token and user:
             name = user.get("name", "Connected")
-            self._nexus_status_lbl.setText(f"Connected as {name}")
+            via = " (API key)" if self._config.is_nexus_api_key_auth() else ""
+            self._nexus_status_lbl.setText(f"Connected as {name}{via}")
             self._nexus_status_lbl.setStyleSheet("font-size:12px;color:#4ecca3;")
         else:
             self._nexus_status_lbl.setText("Not connected")
             self._nexus_status_lbl.setStyleSheet("font-size:12px;color:#8888aa;")
         self._signout_btn.setVisible(bool(token))
+        self._api_key_box.setVisible(not token)
+        self._api_key_row_label.setVisible(not token)
+        self.adjustSize()
+
+    def _connect_api_key(self):
+        """Validate the pasted API key with Nexus, then store it."""
+        api_key = "".join(self._api_key_edit.text().split())
+        if not api_key:
+            self._show_api_key_status("Paste your API key first.", error=True)
+            return
+        self._api_key_btn.setEnabled(False)
+        self._api_key_edit.setEnabled(False)
+        self._show_api_key_status("Checking with Nexus…")
+
+        import threading
+
+        def _work():
+            from app.services.nexus_service import validate_api_key
+            self._api_key_checked.emit(api_key, validate_api_key(api_key))
+
+        threading.Thread(target=_work, daemon=True).start()
+
+    def _on_api_key_checked(self, api_key: str, result):
+        self._api_key_btn.setEnabled(True)
+        self._api_key_edit.setEnabled(True)
+        if result.get("error"):
+            self._show_api_key_status(result["error"], error=True)
+            return
+        self._config.set_nexus_api_key(api_key)
+        self._config.set_nexus_user_info(result)
+        self._api_key_edit.clear()
+        self._api_key_status.setVisible(False)
+        self._load_nexus()
+        self.settings_saved.emit()
+        self.nexus_connected.emit()
+
+    def _show_api_key_status(self, text: str, error: bool = False):
+        color = "#e74c3c" if error else "#8888aa"
+        self._api_key_status.setStyleSheet(f"font-size:11px;color:{color};")
+        self._api_key_status.setText(text)
+        self._api_key_status.setVisible(True)
+
+    def _load(self):
+        self._load_nexus()
         self._me3_path.setText(self._config.get_me3_path())
         self._use_me3.setChecked(self._config.get_use_me3())
         from app.core.me3_service import get_me3_version
@@ -362,9 +452,7 @@ class SettingsDialog(QDialog):
 
     def _sign_out(self):
         self._config.clear_nexus_auth()
-        self._nexus_status_lbl.setText("Not connected")
-        self._nexus_status_lbl.setStyleSheet("font-size:12px;color:#8888aa;")
-        self._signout_btn.setVisible(False)
+        self._load_nexus()
         self.settings_saved.emit()
 
     def _save(self):
