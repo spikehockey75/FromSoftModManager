@@ -10,6 +10,7 @@ import hashlib
 import html
 import json
 import os
+import socket
 import sys
 import threading
 import time
@@ -234,14 +235,22 @@ class _CallbackHandler(BaseHTTPRequestHandler):
             # without ending the attempt that is in progress.
             self._send(
                 200, "Authorization failed",
-                "This sign-in link is out of date. Return to FromSoft Mod "
-                "Manager and start the sign-in again.",
+                "This sign-in link is from an earlier attempt. Continue in "
+                "your most recent Nexus sign-in tab, or click Cancel in "
+                "FromSoft Mod Manager and start the sign-in again.",
             )
             return
 
         with server.result_lock:
+            has_result = bool(server.oauth_code or server.oauth_error)
+            if not has_result and server.cancelled.is_set():
+                # The attempt was cancelled before any result arrived, so
+                # nothing would be done with this one. Don't claim success.
+                cancelled = True
+            else:
+                cancelled = False
             # The first result wins; repeated callbacks only get the page.
-            if not server.oauth_code and not server.oauth_error:
+            if not has_result and not cancelled:
                 if error:
                     server.oauth_error = error
                 elif not code:
@@ -251,7 +260,13 @@ class _CallbackHandler(BaseHTTPRequestHandler):
             succeeded = bool(server.oauth_code)
             message = server.oauth_error or "Unknown error"
 
-        if succeeded:
+        if cancelled:
+            self._send(
+                200, "Sign-in cancelled",
+                "This sign-in was cancelled in FromSoft Mod Manager. "
+                "Start the sign-in again from the app.",
+            )
+        elif succeeded:
             self._send(
                 200, "Authorization successful!",
                 "You can close this tab and return to FromSoft Mod Manager.",
@@ -302,6 +317,36 @@ class _OAuthHTTPServer(ThreadingHTTPServer):
         self.oauth_error = None
         self.result_lock = threading.Lock()
         self.timeout = 0.5  # For handle_request() polling
+        self._connections: set = set()
+        self._connections_lock = threading.Lock()
+
+    def process_request(self, request, client_address):
+        with self._connections_lock:
+            self._connections.add(request)
+        super().process_request(request, client_address)
+
+    def shutdown_request(self, request):
+        with self._connections_lock:
+            self._connections.discard(request)
+        super().shutdown_request(request)
+
+    def close(self):
+        """Stop listening and drop every connection that is still open.
+
+        server_close() alone leaves accepted connections (e.g. a browser's
+        idle speculative one) open until they time out.
+        """
+        try:
+            self.server_close()
+        except Exception:
+            pass
+        with self._connections_lock:
+            connections = list(self._connections)
+        for conn in connections:
+            try:
+                conn.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
 
     def handle_error(self, request, client_address):
         """Ignore per-connection errors (client went away, idle timeout)."""
@@ -427,10 +472,7 @@ class NexusOAuthClient:
             except Exception:
                 break
 
-        try:
-            server.server_close()
-        except Exception:
-            pass
+        server.close()
 
     def _finish(self, server: _OAuthHTTPServer):
         """Turn one attempt's callback result into tokens or an error for poll()."""
