@@ -7,14 +7,16 @@ callback, exchanges the code for JWT tokens, and provides token refresh.
 
 import base64
 import hashlib
+import html
 import json
 import os
+import socket
 import sys
 import threading
 import time
 import uuid
 import webbrowser
-from http.server import HTTPServer, BaseHTTPRequestHandler
+from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from urllib.parse import urlencode, urlparse, parse_qs
 import urllib.request
 import urllib.error
@@ -195,14 +197,30 @@ def refresh_access_token(refresh_token: str) -> dict:
 
 # ── Localhost callback server ────────────────────────────────────
 
+# How long the callback server stays up after it has a result. A browser may
+# repeat the callback (double-clicked Authorize, reload, retry after a slow
+# first attempt); answering those beats showing ERR_CONNECTION_REFUSED.
+_LINGER_SECONDS = 30
+
+_PAGE = (
+    "<html><head><meta charset='utf-8'><title>FromSoft Mod Manager</title></head>"
+    "<body style='font-family:sans-serif;text-align:center;"
+    "padding:60px;background:#1a1a2e;color:#e0e0ec;'>"
+    "<h2>{title}</h2><p>{text}</p></body></html>"
+)
+
+
 class _CallbackHandler(BaseHTTPRequestHandler):
     """Handles the OAuth callback on localhost."""
+
+    # Drop connections that never send a request. Browsers open speculative
+    # connections; without a timeout each one would hold a thread forever.
+    timeout = 10
 
     def do_GET(self):
         parsed = urlparse(self.path)
         if parsed.path != "/callback":
-            self.send_response(404)
-            self.end_headers()
+            self._send(404, "Not found", "")
             return
 
         params = parse_qs(parsed.query)
@@ -210,57 +228,129 @@ class _CallbackHandler(BaseHTTPRequestHandler):
         state = params.get("state", [None])[0]
         error = params.get("error", [None])[0]
 
-        if error:
-            self.server.oauth_error = error
-        elif not code:
-            self.server.oauth_error = "No authorization code received"
-        elif state != self.server.expected_state:
-            self.server.oauth_error = "State mismatch — possible CSRF attack"
-        else:
-            self.server.oauth_code = code
+        server = self.server
+        if state != server.expected_state:
+            # Not part of this sign-in attempt: a forged request, or a browser
+            # tab left over from an earlier attempt being reloaded. Reject it
+            # without ending the attempt that is in progress.
+            self._send(
+                200, "Authorization failed",
+                "This sign-in link is from an earlier attempt. Continue in "
+                "your most recent Nexus sign-in tab, or click Cancel in "
+                "FromSoft Mod Manager and start the sign-in again.",
+            )
+            return
 
-        # Send a user-friendly response page
-        self.send_response(200)
-        self.send_header("Content-Type", "text/html")
-        self.end_headers()
-        if self.server.oauth_code:
-            html = (
-                "<html><body style='font-family:sans-serif;text-align:center;"
-                "padding:60px;background:#1a1a2e;color:#e0e0ec;'>"
-                "<h2>Authorization successful!</h2>"
-                "<p>You can close this tab and return to FromSoft Mod Manager.</p>"
-                "</body></html>"
+        with server.result_lock:
+            has_result = bool(server.oauth_code or server.oauth_error)
+            if not has_result and server.cancelled.is_set():
+                # The attempt was cancelled before any result arrived, so
+                # nothing would be done with this one. Don't claim success.
+                cancelled = True
+            else:
+                cancelled = False
+            # The first result wins; repeated callbacks only get the page.
+            if not has_result and not cancelled:
+                if error:
+                    server.oauth_error = error
+                elif not code:
+                    server.oauth_error = "No authorization code received"
+                else:
+                    server.oauth_code = code
+            succeeded = bool(server.oauth_code)
+            message = server.oauth_error or "Unknown error"
+
+        if cancelled:
+            self._send(
+                200, "Sign-in cancelled",
+                "This sign-in was cancelled in FromSoft Mod Manager. "
+                "Start the sign-in again from the app.",
+            )
+        elif succeeded:
+            self._send(
+                200, "Authorization successful!",
+                "You can close this tab and return to FromSoft Mod Manager.",
             )
         else:
-            html = (
-                "<html><body style='font-family:sans-serif;text-align:center;"
-                "padding:60px;background:#1a1a2e;color:#e0e0ec;'>"
-                f"<h2>Authorization failed</h2>"
-                f"<p>{self.server.oauth_error or 'Unknown error'}</p>"
-                "</body></html>"
-            )
-        self.wfile.write(html.encode("utf-8"))
+            self._send(200, "Authorization failed", html.escape(message))
+
+    def _send(self, status: int, title: str, text: str):
+        body = _PAGE.format(title=title, text=text).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.wfile.write(body)
 
     def log_message(self, format, *args):
         """Suppress default HTTP server logging."""
         pass
 
 
-class _OAuthHTTPServer(HTTPServer):
-    """HTTPServer subclass to hold OAuth state."""
+class _OAuthHTTPServer(ThreadingHTTPServer):
+    """HTTP server for one sign-in attempt; holds everything that attempt needs.
+
+    Threaded so that a connection which is open but idle (a browser's
+    speculative connection) cannot block the real callback request behind it.
+
+    The PKCE verifier, redirect URI and cancel flag live here rather than on
+    the client, so a listener left over from an earlier attempt can never use
+    or change the state of a newer one.
+    """
 
     # HTTPServer defaults to SO_REUSEADDR, which on Windows lets us bind a
     # port another program is already listening on. The browser callback then
     # reaches that program instead of us (ERR_INVALID_HTTP_RESPONSE). Fail
     # the bind instead so we can detect the conflict and pick another port.
     allow_reuse_address = False
+    daemon_threads = True
+    block_on_close = False   # don't wait for idle connections when closing
 
-    def __init__(self, state: str, *args, **kwargs):
+    def __init__(self, state: str, code_verifier: str, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.expected_state = state
+        self.code_verifier = code_verifier
+        self.redirect_uri = _redirect_uri(self.server_address[1])
+        self.cancelled = threading.Event()
         self.oauth_code = None
         self.oauth_error = None
+        self.result_lock = threading.Lock()
         self.timeout = 0.5  # For handle_request() polling
+        self._connections: set = set()
+        self._connections_lock = threading.Lock()
+
+    def process_request(self, request, client_address):
+        with self._connections_lock:
+            self._connections.add(request)
+        super().process_request(request, client_address)
+
+    def shutdown_request(self, request):
+        with self._connections_lock:
+            self._connections.discard(request)
+        super().shutdown_request(request)
+
+    def close(self):
+        """Stop listening and drop every connection that is still open.
+
+        server_close() alone leaves accepted connections (e.g. a browser's
+        idle speculative one) open until they time out.
+        """
+        try:
+            self.server_close()
+        except Exception:
+            pass
+        with self._connections_lock:
+            connections = list(self._connections)
+        for conn in connections:
+            try:
+                conn.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+
+    def handle_error(self, request, client_address):
+        """Ignore per-connection errors (client went away, idle timeout)."""
+        pass
 
 
 # ── Main OAuth client ────────────────────────────────────────────
@@ -281,52 +371,58 @@ class NexusOAuthClient:
     def __init__(self):
         self._tokens: dict | None = None
         self._error: str | None = None
-        self._code_verifier: str = ""
         self._state: str = ""
         self._redirect_uri: str = REDIRECT_URI
+        # The current attempt's server. Only this server may publish a result.
         self._server: _OAuthHTTPServer | None = None
-        self._thread: threading.Thread | None = None
-        self._done = threading.Event()
+        self._lock = threading.Lock()
 
     def start(self):
-        """Generate PKCE params, start localhost server, and open browser."""
-        self._tokens = None
-        self._error = None
-        self._done.clear()
+        """Generate PKCE params, start localhost server, and open browser.
 
-        self._code_verifier = _generate_code_verifier()
-        code_challenge = _generate_code_challenge(self._code_verifier)
-        self._state = str(uuid.uuid4())
+        Starting again abandons any attempt still in progress on this client.
+        """
+        code_verifier = _generate_code_verifier()
+        code_challenge = _generate_code_challenge(code_verifier)
+        state = str(uuid.uuid4())
 
         # Start localhost callback server: preferred port first, then any
         # free port chosen by the OS (port 0) if the preferred one is taken.
-        self._server = None
+        server = None
         last_err: OSError | None = None
         for port in (REDIRECT_PORT, 0):
             try:
-                self._server = _OAuthHTTPServer(
-                    self._state,
+                server = _OAuthHTTPServer(
+                    state,
+                    code_verifier,
                     ("127.0.0.1", port),
                     _CallbackHandler,
                 )
                 break
             except OSError as e:
                 last_err = e
-        if not self._server:
-            self._error = f"Could not start local callback server: {last_err}"
-            return
-        self._redirect_uri = _redirect_uri(self._server.server_address[1])
 
-        self._thread = threading.Thread(target=self._serve, daemon=True)
-        self._thread.start()
+        with self._lock:
+            if self._server:
+                self._server.cancelled.set()
+            self._server = server
+            self._tokens = None
+            self._error = None
+            self._state = state
+            if not server:
+                self._error = f"Could not start local callback server: {last_err}"
+                return
+            self._redirect_uri = server.redirect_uri
+
+        threading.Thread(target=self._serve, args=(server,), daemon=True).start()
 
         # Build and open authorize URL
         params = urlencode({
             "client_id": CLIENT_ID,
             "response_type": "code",
             "scope": "",
-            "redirect_uri": self._redirect_uri,
-            "state": self._state,
+            "redirect_uri": server.redirect_uri,
+            "state": state,
             "code_challenge_method": "S256",
             "code_challenge": code_challenge,
         })
@@ -338,57 +434,61 @@ class NexusOAuthClient:
         Returns (tokens_dict, error).
         tokens_dict keys: access_token, refresh_token, expires_at, user
         """
-        return self._tokens, self._error
+        with self._lock:
+            return self._tokens, self._error
 
     def stop(self):
-        """Shut down the callback server and clean up."""
-        self._done.set()
-        if self._server:
-            try:
-                # Close the socket so handle_request() unblocks immediately.
-                # Do NOT call shutdown() — it deadlocks when handle_request()
-                # is blocking in the serve thread.
-                self._server.server_close()
-            except Exception:
-                pass
+        """End the flow. Safe to call at any point, including after success.
+
+        Before a result arrives this cancels the attempt and its callback
+        server closes within its poll interval. After a result the server
+        lingers briefly to answer repeated callbacks, then closes itself.
+        Either way, nothing from this attempt is published after stop().
+        """
+        with self._lock:
+            if self._server:
+                self._server.cancelled.set()
             self._server = None
 
-    def _serve(self):
-        """Run the callback server until we get a code/error or are stopped."""
-        server = self._server
-        if not server:
-            return
+    def _serve(self, server: _OAuthHTTPServer):
+        """Run one attempt's server until cancelled, or until shortly after a result."""
+        linger_until = None
+        while True:
+            now = time.monotonic()
+            if linger_until is None:
+                if server.cancelled.is_set():
+                    break   # abandoned before its result was picked up
+                if server.oauth_code or server.oauth_error:
+                    # Finish on another thread so we keep answering requests.
+                    linger_until = now + _LINGER_SECONDS
+                    threading.Thread(
+                        target=self._finish, args=(server,), daemon=True
+                    ).start()
+            elif now >= linger_until:
+                break
 
-        while not self._done.is_set():
             try:
-                server.handle_request()
+                server.handle_request()   # returns after server.timeout if idle
             except Exception:
-                # Socket closed by stop() — exit cleanly
                 break
 
-            if server.oauth_error:
-                self._error = server.oauth_error
-                self._done.set()
-                break
+        server.close()
 
-            if server.oauth_code:
-                # Exchange the code for tokens
-                tokens = exchange_code_for_tokens(
-                    server.oauth_code, self._code_verifier, self._redirect_uri
-                )
-                if "error" in tokens:
-                    self._error = tokens["error"]
-                else:
-                    # Attach user info extracted from JWT
-                    tokens["user"] = extract_user_info(
-                        tokens.get("access_token", "")
-                    )
-                    self._tokens = tokens
-                self._done.set()
-                break
+    def _finish(self, server: _OAuthHTTPServer):
+        """Turn one attempt's callback result into tokens or an error for poll()."""
+        tokens, error = None, server.oauth_error
+        if not error:
+            result = exchange_code_for_tokens(
+                server.oauth_code, server.code_verifier, server.redirect_uri
+            )
+            if "error" in result:
+                error = result["error"]
+            else:
+                # Attach user info extracted from JWT
+                result["user"] = extract_user_info(result.get("access_token", ""))
+                tokens = result
 
-        # Release the port as soon as the flow ends (success, error or stop).
-        try:
-            server.server_close()
-        except Exception:
-            pass
+        with self._lock:
+            # Publish only if this is still the client's current attempt.
+            if self._server is server:
+                self._tokens, self._error = tokens, error
